@@ -503,7 +503,13 @@ class GitAutoSync:
                 backup_file(self.root, rel, reason="git_autosave")
             self._git("add", "-A")
             msg = f"AutoSync ({self.author}): {', '.join(dirty[:4])}"
-            c_code, c_out = self._git("commit", "-m", msg)
+            n_code, n_out = self._git("config", "--get", "user.name")
+            e_code, e_out = self._git("config", "--get", "user.email")
+            commit_args = []
+            if n_code != 0 or not n_out.strip() or e_code != 0 or not e_out.strip():
+                safe_author = "".join(c for c in self.author if c.isalnum() or c in "-_") or "NovaPeer"
+                commit_args = ["-c", f"user.name={safe_author}", "-c", f"user.email={safe_author}@novamenusync.local"]
+            c_code, c_out = self._git(*commit_args, "commit", "-m", msg)
             if c_code == 0:
                 self.log(f"[GIT] Committed: {msg}")
             elif "nothing to commit" not in c_out.lower():
