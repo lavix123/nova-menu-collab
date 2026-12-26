@@ -1,4 +1,4 @@
-שלום
+הייייי
 
 # Nova / Lavity Quest Menu (Live Sync Repo)
 
