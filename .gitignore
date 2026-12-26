@@ -1,6 +1,9 @@
 .sync_backups/
 .sync_hub/
 *.bak
+*.log
+*.pid
+sync_config.json
 *.nova_tmp*
 __pycache__/
 build/

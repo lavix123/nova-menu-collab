@@ -285,7 +285,7 @@ def make_handler(hub: SyncHubState):
 class DirectSyncClient:
     """Polls local folder AND remote SyncHubState for two-way live sync."""
 
-    def __init__(self, root: Path, base_url: str, token: str, author: str, log_fn, interval: float = 1.2):
+    def __init__(self, root: Path, base_url: str, token: str, author: str, log_fn, interval: float = 1.0):
         self.root = root
         self.base_url = base_url.rstrip("/")
         self.token = token
@@ -443,7 +443,7 @@ class DirectSyncClient:
 class GitAutoSync:
     """Watches a Git working tree and syncs automatically via pull --rebase + commit + push."""
 
-    def __init__(self, root: Path, branch: str, author: str, log_fn, interval: float = 2.5):
+    def __init__(self, root: Path, branch: str, author: str, log_fn, interval: float = 1.0):
         self.root = root
         self.branch = branch.strip() or "main"
         self.author = author
@@ -807,6 +807,213 @@ def launch_gui(default_dir: Path):
     root_win.mainloop()
 
 
+def get_state_dir() -> Path:
+    if sys.platform == "win32":
+        d = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "NovaMenuSync"
+    else:
+        d = Path.home() / ".nova_menu_sync"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def get_config_path() -> Path:
+    if getattr(sys, "frozen", False):
+        exe_cfg = Path(sys.executable).resolve().parent / "sync_config.json"
+        if exe_cfg.exists():
+            return exe_cfg
+    return get_state_dir() / "sync_config.json"
+
+
+def is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            h = kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+            kernel32.CloseHandle(h)
+            return bool(ok and code.value == 259)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_single_instance(state_dir: Path) -> bool:
+    pid_file = state_dir / "nova_sync.pid"
+    if pid_file.exists():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if old_pid != os.getpid() and is_pid_running(old_pid):
+                return False
+        except Exception:
+            pass
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    return True
+
+
+def release_single_instance(state_dir: Path):
+    pid_file = state_dir / "nova_sync.pid"
+    try:
+        if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_file.unlink()
+    except Exception:
+        pass
+
+
+def save_sync_config(mode: str, root_dir: Path, branch: str, name: str, interval: float, url: str = "", token: str = ""):
+    cfg = {
+        "mode": mode,
+        "dir": str(root_dir.resolve()),
+        "branch": branch,
+        "name": name,
+        "interval": interval,
+        "url": url,
+        "token": token,
+    }
+    raw = json.dumps(cfg, indent=2)
+    (get_state_dir() / "sync_config.json").write_text(raw, encoding="utf-8")
+    if getattr(sys, "frozen", False):
+        try:
+            (Path(sys.executable).resolve().parent / "sync_config.json").write_text(raw, encoding="utf-8")
+        except Exception:
+            pass
+
+
+def build_daemon_command(root_dir: Path, branch: str, name: str, interval: float) -> list[str]:
+    if getattr(sys, "frozen", False):
+        cmd_base = [str(Path(sys.executable).resolve())]
+    else:
+        py = Path(sys.executable).resolve()
+        if sys.platform == "win32":
+            pyw = py.with_name("pythonw.exe")
+            if pyw.exists():
+                py = pyw
+        cmd_base = [str(py), str(Path(__file__).resolve())]
+    return cmd_base + [
+        "--daemon",
+        "--mode", "git",
+        "--dir", str(root_dir.resolve()),
+        "--branch", branch,
+        "--name", name,
+        "--interval", str(interval),
+    ]
+
+
+def spawn_detached_daemon(cmd: list[str]):
+    kwargs = {}
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = si
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **kwargs)
+
+
+def install_startup(args):
+    root_dir = Path(args.dir).resolve()
+    save_sync_config(args.mode, root_dir, args.branch, args.name, args.interval, args.url, args.token)
+    cmd = build_daemon_command(root_dir, args.branch, args.name, args.interval)
+
+    if sys.platform == "win32":
+        import winreg
+        cmd_str = subprocess.list2cmdline(cmd)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "NovaMenuSync", 0, winreg.REG_SZ, cmd_str)
+        print(f"[STARTUP] Installed Windows Registry Run entry: {cmd_str}")
+    elif sys.platform == "darwin":
+        plist_dir = Path.home() / "Library" / "LaunchAgents"
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = plist_dir / "com.novamenu.sync.plist"
+        args_xml = "\n".join(f"        <string>{a}</string>" for a in cmd)
+        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.novamenu.sync</string>
+    <key>ProgramArguments</key>
+    <array>
+{args_xml}
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+</dict>
+</plist>
+"""
+        plist_path.write_text(plist, encoding="utf-8")
+        subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+        subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True)
+        print(f"[STARTUP] Installed macOS LaunchAgent: {plist_path}")
+    else:
+        autostart_dir = Path.home() / ".config" / "autostart"
+        autostart_dir.mkdir(parents=True, exist_ok=True)
+        exec_line = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+        desktop = autostart_dir / "novamenusync.desktop"
+        desktop.write_text(
+            f"[Desktop Entry]\nType=Application\nName=NovaMenuSync\nExec={exec_line}\nX-GNOME-Autostart-enabled=true\n",
+            encoding="utf-8",
+        )
+        print(f"[STARTUP] Installed Linux autostart desktop file: {desktop}")
+
+    if not args.no_start:
+        spawn_detached_daemon(cmd)
+        print("[DAEMON] Started background sync process.")
+
+
+def run_daemon(args):
+    state_dir = get_state_dir()
+    if not acquire_single_instance(state_dir):
+        return
+
+    log_path = state_dir / "nova_sync.log"
+    log_lock = threading.Lock()
+
+    def daemon_log(msg: str):
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}\n"
+        with log_lock:
+            try:
+                if log_path.exists() and log_path.stat().st_size > 262144:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-65536:]
+                    log_path.write_text(tail, encoding="utf-8")
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(line)
+            except Exception:
+                pass
+
+    ctrl = SyncController(daemon_log)
+    root_path = Path(args.dir).resolve()
+    daemon_log(f"[BOOT] NovaMenuSync background daemon active on {root_path} (interval={args.interval}s)")
+    try:
+        if args.mode == "host":
+            ctrl.start_host(root_path, args.port, args.token, args.name)
+        elif args.mode == "join":
+            ctrl.start_join(root_path, args.url, args.token, args.name)
+        else:
+            ctrl.start_git(root_path, args.branch, args.name)
+            if ctrl.git_sync:
+                ctrl.git_sync.interval = max(0.5, float(args.interval))
+
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        daemon_log("[DAEMON] Stopping...")
+    finally:
+        ctrl.stop()
+        release_single_instance(state_dir)
+
+
 def run_cli(args):
     def cli_log(msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -823,6 +1030,8 @@ def run_cli(args):
             ctrl.start_join(root_path, args.url, args.token, args.name)
         elif args.mode == "git":
             ctrl.start_git(root_path, args.branch, args.name)
+            if ctrl.git_sync:
+                ctrl.git_sync.interval = max(0.5, float(args.interval))
 
         while True:
             time.sleep(0.5)
@@ -834,21 +1043,50 @@ def run_cli(args):
 
 def main():
     default_shared = Path(__file__).resolve().parent / "shared_menu"
+    if not default_shared.exists() and (Path(__file__).resolve().parent / ".git").exists():
+        default_shared = Path(__file__).resolve().parent
+
     parser = argparse.ArgumentParser(description="NovaMenuSync - 2-way live menu sync")
-    parser.add_argument("--cli", action="store_true", help="Run headless CLI watcher (for Claude Code / scripts)")
-    parser.add_argument("--mode", choices=["host", "join", "git"], default="host")
+    parser.add_argument("--cli", action="store_true", help="Run headless CLI watcher with stdout logs")
+    parser.add_argument("--daemon", action="store_true", help="Run silently in background (no window, writes nova_sync.log)")
+    parser.add_argument("--gui", action="store_true", help="Force open configuration GUI window")
+    parser.add_argument("--install-startup", action="store_true", help="Register auto-start on boot and launch silent daemon")
+    parser.add_argument("--no-start", action="store_true", help="With --install-startup, register startup without launching now")
+    parser.add_argument("--mode", choices=["host", "join", "git"], default="git")
     parser.add_argument("--dir", default=str(default_shared), help="Folder to sync")
     parser.add_argument("--port", type=int, default=8765, help="Host HTTP listen port")
     parser.add_argument("--url", default="", help="Host URL when using --mode join")
     parser.add_argument("--token", default="nova-sync-room", help="Shared room secret token")
     parser.add_argument("--branch", default="main", help="Git branch when using --mode git")
     parser.add_argument("--name", default="Peer", help="Author label in sync logs/commits")
+    parser.add_argument("--interval", type=float, default=1.0, help="Sync interval in seconds (default: 1.0)")
     args = parser.parse_args()
 
-    if args.cli:
+    if args.install_startup:
+        install_startup(args)
+    elif args.daemon:
+        run_daemon(args)
+    elif args.cli:
         run_cli(args)
+    elif args.gui:
+        launch_gui(Path(args.dir).resolve())
     else:
-        launch_gui(default_shared)
+        cfg_path = get_config_path()
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                args.mode = cfg.get("mode", "git")
+                args.dir = cfg.get("dir", args.dir)
+                args.branch = cfg.get("branch", "main")
+                args.name = cfg.get("name", args.name)
+                args.interval = float(cfg.get("interval", 1.0))
+                args.url = cfg.get("url", "")
+                args.token = cfg.get("token", args.token)
+                run_daemon(args)
+                return
+            except Exception:
+                pass
+        launch_gui(Path(args.dir).resolve())
 
 
 if __name__ == "__main__":
