@@ -1,0 +1,8 @@
+.sync_backups/
+.sync_hub/
+*.bak
+*.nova_tmp*
+__pycache__/
+build/
+dist/
+.DS_Store
