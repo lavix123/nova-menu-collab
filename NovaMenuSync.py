@@ -470,7 +470,10 @@ class GitAutoSync:
             errors="replace",
             **extra,
         )
-        out = (p.stdout + "\n" + p.stderr).strip()
+        # Preserve leading space in `git status --porcelain` (" M file.js"); only trim trailing whitespace.
+        out = p.stdout.rstrip("\r\n")
+        if p.stderr and p.stderr.strip():
+            out = (out + "\n" + p.stderr.strip()).strip("\r\n")
         return p.returncode, out
 
     def start(self):
@@ -481,18 +484,20 @@ class GitAutoSync:
 
     def _ensure_backup_if_dirty(self):
         code, st = self._git("status", "--porcelain")
-        if code != 0 or not st:
+        if code != 0 or not st.strip():
             return []
         changed = []
         for line in st.splitlines():
-            if len(line) > 3:
+            if len(line) >= 4:
                 rel = line[3:].strip().strip('"').split(" -> ")[-1]
-                changed.append(rel)
+                if rel:
+                    changed.append(rel)
         return changed
 
     def sync_once(self):
         dirty = self._ensure_backup_if_dirty()
         if dirty:
+            self.log(f"[DETECTED] File change in folder: {', '.join(dirty[:4])}")
             # Save quick backup snapshot before pull/rebase in case both edited same lines
             for rel in dirty[:10]:
                 backup_file(self.root, rel, reason="git_autosave")
@@ -504,28 +509,32 @@ class GitAutoSync:
             elif "nothing to commit" not in c_out.lower():
                 self.log(f"[GIT COMMIT] {c_out}")
 
-        f_code, _ = self._git("fetch", "origin", self.branch)
-        if f_code == 0:
-            _, behind_out = self._git("rev-list", "--count", f"HEAD..origin/{self.branch}")
-            _, ahead_out = self._git("rev-list", "--count", f"origin/{self.branch}..HEAD")
-            behind = int(behind_out.strip()) if behind_out.strip().isdigit() else 0
-            ahead = int(ahead_out.strip()) if ahead_out.strip().isdigit() else 0
+        f_code, f_out = self._git("fetch", "origin", self.branch)
+        if f_code != 0:
+            if f_out.strip():
+                self.log(f"[GIT FETCH ERR] {f_out.strip()}")
+            return
 
-            if behind > 0:
-                p_code, p_out = self._git("pull", "--rebase", "origin", self.branch)
-                if p_code == 0:
-                    self.log(f"[GIT PULL] Pulled {behind} commit(s) from origin/{self.branch}")
-                else:
-                    self._git("rebase", "--abort")
-                    self.log(f"[GIT CONFLICT] Auto-rebase failed; kept local backups in .sync_backups/: {p_out}")
-                    return
+        _, behind_out = self._git("rev-list", "--count", f"HEAD..origin/{self.branch}")
+        _, ahead_out = self._git("rev-list", "--count", f"origin/{self.branch}..HEAD")
+        behind = int(behind_out.strip()) if behind_out.strip().isdigit() else 0
+        ahead = int(ahead_out.strip()) if ahead_out.strip().isdigit() else 0
 
-            if ahead > 0 or dirty:
-                push_code, push_out = self._git("push", "origin", self.branch)
-                if push_code == 0:
-                    self.log(f"[GIT PUSH] Pushed to origin/{self.branch}")
-                else:
-                    self.log(f"[GIT PUSH ERR] {push_out}")
+        if behind > 0:
+            p_code, p_out = self._git("pull", "--rebase", "origin", self.branch)
+            if p_code == 0:
+                self.log(f"[GIT PULL] Received {behind} update(s) from origin/{self.branch}")
+            else:
+                self._git("rebase", "--abort")
+                self.log(f"[GIT CONFLICT] Auto-rebase failed; kept local backups in .sync_backups/: {p_out}")
+                return
+
+        if ahead > 0 or dirty:
+            push_code, push_out = self._git("push", "origin", self.branch)
+            if push_code == 0:
+                self.log(f"[GIT PUSH] Sent changes to origin/{self.branch}")
+            else:
+                self.log(f"[GIT PUSH ERR] {push_out}")
 
     def _loop(self):
         self.log(f"[GIT] Git Auto-Sync started on {self.root} (branch: {self.branch})")
