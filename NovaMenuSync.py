@@ -453,6 +453,14 @@ class GitAutoSync:
         self._thread: threading.Thread | None = None
 
     def _git(self, *args: str) -> tuple[int, str]:
+        extra = {}
+        if sys.platform == "win32":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = subprocess.SW_HIDE
+            extra["startupinfo"] = si
+            extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
         p = subprocess.run(
             ["git", *args],
             cwd=str(self.root),
@@ -460,6 +468,7 @@ class GitAutoSync:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **extra,
         )
         out = (p.stdout + "\n" + p.stderr).strip()
         return p.returncode, out
