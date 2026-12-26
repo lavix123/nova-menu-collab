@@ -1,3 +1,5 @@
+שלום
+
 # Nova / Lavity Quest Menu (Live Sync Repo)
 
 Shared private repository for co-developing the Animal Company Quest menu using **Antigravity** and **Claude Code**.
